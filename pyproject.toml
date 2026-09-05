@@ -1,0 +1,19 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "idafix"
+version = "0.1.0"
+description = "Repair an IDA database that opens as \"Database is empty\" (error 4)"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+idafix = "idafix:main"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["idafix.py"]
+
+[tool.hatch.build.targets.wheel.sources]
+"idafix.py" = "idafix.py"
