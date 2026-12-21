@@ -10,9 +10,22 @@ database is intact and the B-tree itself traverses perfectly.
 IDA's own repair (page0[18] = 1, "Database is not closed. Do you want IDA to
 repair it?") rebuilds the index but cannot resurrect a record that is not there.
 
+A packed database is a fixed header (whose layout is identical for both packings)
+followed by the five sections (id0, id1, nam, til, id2) concatenated, then a CRC32
+of the sections.  How that payload is written depends on the packing chosen when
+saving:
+
+  Pack (Compress)  header + zstd frame(sections + CRC32)
+  Pack (Store)    header + sections + CRC32      (raw, no compression)
+
+Both are read transparently.  A repaired database is written back with the same
+packing as its source (see --pack), so a Pack (Store) database stays one -- no
+zstd is involved anywhere for those.
+
 Usage
-    idafix.py diagnose <db>
+    idafix.py diagnose <db> [--force-store]
     idafix.py repair   <db> [-o OUT] [--binary INPUT_EXE | --donor DONOR_DB]
+                        [--pack {auto,store,zstd}] [--force-store]
     idafix.py inventory <db>
 
 <db> may be a packed .i64/.idb, a bare .id0, or a directory of unpacked sections.
@@ -34,6 +47,9 @@ ROOT_NODE_ID = 0xFF00000000000002
 ROOT_NODE_NAME = b"Root Node"
 SECTIONS = [("id0", 0x21), ("id1", 0x29), ("nam", 0x31), ("til", 0x41), ("id2", 0x49)]
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+PAYLOAD_OFF = 0x0E          # u32 in the header: offset of the section payload
+HEADER_MIN = 0x51           # last section size field ends at 0x49 + 8
+CHUNK = 1 << 20
 
 
 # --------------------------------------------------------------------------- #
@@ -42,7 +58,7 @@ ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 class BTree:
     """Read/write access to an IDA "B-tree v2" id0 section."""
 
-    def __init__(self, blob: bytes):
+    def __init__(self, blob):
         self.d = bytearray(blob)
         (self.next_free, self.page_size, self.root,
          self.records, self.pages) = struct.unpack_from("<IHIII", self.d, 0)
@@ -204,19 +220,28 @@ class BTree:
         return touched
 
     def check(self) -> dict:
-        """Structural self-check; returns a report dict."""
+        """Structural self-check; returns a report dict.
+
+        Streaming: never materialises the key list, so a multi-hundred-MB id0
+        costs no more than the tree itself.
+        """
         rep = {"ok": True, "error": None}
         try:
-            keys = [k for k, _ in self.walk()]
+            count, sorted_ok, prev = 0, True, None
+            for k, _v in self.walk():
+                if prev is not None and prev >= k:
+                    sorted_ok = False
+                prev = k
+                count += 1
         except Exception as exc:                    # noqa: BLE001
             return {"ok": False, "error": str(exc), "keys": 0,
                     "reachable_pages": 0, "sorted": False, "sentinels": "n/a"}
-        rep["keys"] = len(keys)
+        rep["keys"] = count
         rep["reachable_pages"] = len(self.reachable)
         rep["file_pages"] = self.npages
         rep["header_records"] = self.records
         rep["header_pages"] = self.pages
-        rep["sorted"] = all(keys[i] < keys[i + 1] for i in range(len(keys) - 1))
+        rep["sorted"] = sorted_ok
         good = tot = 0
         for n in range(1, self.npages):
             p = self.page(n)
@@ -237,23 +262,70 @@ def node_prefix(nodeid: int) -> bytes:
 
 
 # --------------------------------------------------------------------------- #
+# zstd access (needed only for Pack (Compress) databases)
+# --------------------------------------------------------------------------- #
+def _zstd_impl():
+    """('module', zstandard) | ('cli', None) | (None, None)."""
+    try:
+        import zstandard
+        return "module", zstandard
+    except ImportError:
+        pass
+    if shutil.which("zstd"):
+        return "cli", None
+    return None, None
+
+
+def _zstd_decompress_to(src: str, dst: str):
+    kind, mod = _zstd_impl()
+    if kind == "module":
+        with open(src, "rb") as fi, open(dst, "wb") as fo:
+            with mod.ZstdDecompressor().stream_reader(fi) as sr:
+                shutil.copyfileobj(sr, fo, CHUNK)
+    elif kind == "cli":
+        with open(dst, "wb") as fo:
+            subprocess.run(["zstd", "-d", "-c", src], check=True, stdout=fo)
+    else:
+        raise SystemExit("this database is zstd-packed, but no decompressor is "
+                         "available: install the `zstd` binary or "
+                         "`pip install zstandard`")
+
+
+def _zstd_compress_to(src: str, fo, level: int):
+    kind, mod = _zstd_impl()
+    if kind == "module":
+        cctx = mod.ZstdCompressor(level=level)
+        with cctx.stream_writer(fo) as sw:
+            with open(src, "rb") as fi:
+                shutil.copyfileobj(fi, sw, CHUNK)
+    elif kind == "cli":
+        subprocess.run(["zstd", "-%d" % level, "-c", src], check=True, stdout=fo)
+    else:
+        raise SystemExit("cannot write a zstd-packed database: install the "
+                         "`zstd` binary or `pip install zstandard`")
+
+
+# --------------------------------------------------------------------------- #
 # .i64 container
 # --------------------------------------------------------------------------- #
 class Database:
-    """A packed .i64/.idb, a bare .id0, or a directory of unpacked sections."""
+    """A packed .i64/.idb (zstd or stored), a bare .id0, or a directory of
+    unpacked sections."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, force_store: bool = False):
         self.path = path
         self.packed = False
+        self.pack = None                 # "zstd" | "store" when packed
         self.header = b""
-        self.sections: dict[str, bytes] = {}
+        self.sections: dict = {}
+        self._backing = None             # buffer under self.sections views
         if os.path.isdir(path):
             self._load_dir(path)
         elif path.endswith(".id0"):
             self._load_dir(os.path.dirname(path) or ".",
                            stem=os.path.basename(path)[:-4])
         else:
-            self._load_packed(path)
+            self._load_packed(path, force_store)
 
     def _load_dir(self, d: str, stem: str | None = None):
         if stem is None:
@@ -269,50 +341,170 @@ class Database:
             raise SystemExit("no id0 section found")
         self.stem = stem
 
-    def _load_packed(self, path: str):
+    def _load_packed(self, path: str, force_store: bool = False):
         d = open(path, "rb").read()
         if d[:4] not in (b"IDA2", b"IDA1"):
             raise SystemExit("%s: not an IDA database (magic %r)" % (path, d[:4]))
-        i = d.find(ZSTD_MAGIC)
-        if i < 0:
-            raise SystemExit("%s: no zstd frame (unpacked or unsupported)" % path)
-        self.header = d[:i]
+        if len(d) < HEADER_MIN:
+            raise SystemExit("%s: too short for a packed IDA 9 database" % path)
         sizes = {n: struct.unpack_from("<Q", d, o)[0] for n, o in SECTIONS}
-        out = subprocess.run(["zstd", "-d", "-c"], input=d[i:],
-                             capture_output=True).stdout
         total = sum(sizes.values())
-        if len(out) != total + 4:
-            raise SystemExit("payload %d != sections %d + 4 crc" % (len(out), total))
-        crc = struct.unpack("<I", out[-4:])[0]
-        if zlib.crc32(out[:-4]) != crc:
-            raise SystemExit("payload CRC32 mismatch")
-        off = 0
+        mv = memoryview(d)
+        hdr_off = struct.unpack_from("<I", d, PAYLOAD_OFF)[0]
+        tail_off = len(d) - total - 4
+
+        # Where the payload can start: the header records its own length, and
+        # a stored payload always ends the file at sections + CRC32.
+        cands = []
+        for c in (hdr_off, tail_off):
+            if 0 < c < len(d) and c not in cands:
+                cands.append(c)
+
+        # 1) Pack (Store): the five sections raw, followed by their CRC32.
+        for c in cands:
+            if len(d) - c == total + 4 and \
+               zlib.crc32(mv[c:-4]) & 0xFFFFFFFF == \
+               struct.unpack_from("<I", d, len(d) - 4)[0]:
+                self._split_stored(d, mv, c, sizes)
+                self.packed, self.pack = True, "store"
+                self.stem = os.path.basename(path).rsplit(".", 1)[0]
+                return
+
+        # 2) Pack (Compress): one zstd frame holding sections + CRC32, usually
+        #    exactly where the header says the payload starts.
+        for c in cands:
+            if d[c:c + 4] == ZSTD_MAGIC and self._try_zstd(d, c, sizes, total):
+                self.header = d[:c]
+                self.packed, self.pack = True, "zstd"
+                self.stem = os.path.basename(path).rsplit(".", 1)[0]
+                return
+        # 2b) Not there?  Scan.  False positives cost a failed validation only.
+        start, tries = 0, 4
+        while tries:
+            i = d.find(ZSTD_MAGIC, start)
+            if i < 0:
+                break
+            if i not in cands and self._try_zstd(d, i, sizes, total):
+                self.header = d[:i]
+                self.packed, self.pack = True, "zstd"
+                self.stem = os.path.basename(path).rsplit(".", 1)[0]
+                return
+            start, tries = i + 1, tries - 1
+
+        # 3) Stored layout with a bad CRC32 (a damaged file): load it anyway.
+        if force_store and cands and cands[0] + total + 4 <= len(d):
+            c = cands[0]
+            print("WARNING     : %s: stored payload CRC32 does not match; "
+                  "loading anyway (--force-store)" % path)
+            self._split_stored(d, mv, c, sizes)
+            self.packed, self.pack = True, "store"
+            self.stem = os.path.basename(path).rsplit(".", 1)[0]
+            return
+
+        raise SystemExit(
+            "%s: unsupported packing (no zstd frame, and the stored layout does "
+            "not verify: payload at %d, %d bytes there, sections want %d + 4). "
+            "For a damaged 'Pack (Store)' database retry with --force-store."
+            % (path, hdr_off, len(d) - hdr_off, total))
+
+    def _split_stored(self, d, mv, c, sizes):
+        """Sections are views into the file buffer; `_backing` keeps it alive."""
+        self.header = d[:c]
+        off = c
         for n, _o in SECTIONS:
-            self.sections[n] = out[off:off + sizes[n]]
+            self.sections[n] = mv[off:off + sizes[n]]
             off += sizes[n]
-        self.packed = True
-        self.stem = os.path.basename(path).rsplit(".", 1)[0]
+        self._backing = d
+
+    def _try_zstd(self, d, c, sizes, total) -> bool:
+        """Validate a zstd frame at d[c:] and load its sections; False if bogus."""
+        try:
+            with tempfile.TemporaryDirectory(prefix="idafix-") as td:
+                src = os.path.join(td, "frame.zst")
+                raw = os.path.join(td, "raw")
+                with open(src, "wb") as f:
+                    f.write(memoryview(d)[c:])
+                _zstd_decompress_to(src, raw)
+                body = os.path.getsize(raw) - 4
+                if body != total:
+                    return False
+                crc, off = 0, 0
+                with open(raw, "rb") as f:
+                    while off < body:
+                        blk = f.read(min(CHUNK, body - off))
+                        if not blk:
+                            return False
+                        crc = zlib.crc32(blk, crc)
+                        off += len(blk)
+                    if crc & 0xFFFFFFFF != struct.unpack("<I", f.read(4))[0]:
+                        return False
+                    f.seek(0)
+                    for n, _o in SECTIONS:
+                        self.sections[n] = f.read(sizes[n])
+            return True
+        except SystemExit:
+            raise
+        except Exception:                                   # noqa: BLE001
+            return False
 
     def btree(self) -> BTree:
         return BTree(self.sections["id0"])
 
-    def write_packed(self, out_path: str, level: int = 19):
-        if not self.header:
-            raise SystemExit("cannot repack: source was not a packed .i64")
+    def _updated_header(self) -> bytearray:
         hdr = bytearray(self.header)
+        if len(hdr) < HEADER_MIN:
+            raise SystemExit("cannot repack: header is truncated")
         for n, off in SECTIONS:
             struct.pack_into("<Q", hdr, off, len(self.sections[n]))
-        body = b"".join(self.sections[n] for n, _ in SECTIONS)
-        payload = body + struct.pack("<I", zlib.crc32(body))
-        frame = subprocess.run(["zstd", "-%d" % level, "-c"], input=payload,
-                               capture_output=True).stdout
-        open(out_path, "wb").write(bytes(hdr) + frame)
+        return hdr
+
+    def write_packed(self, out_path: str, level: int = 19,
+                     method: str | None = None):
+        """Write header + sections + CRC32, zstd-compressed or stored."""
+        if not self.header:
+            raise SystemExit("cannot repack: source was not a packed .i64")
+        method = method or self.pack or "zstd"
+        if method not in ("store", "zstd"):
+            raise SystemExit("unknown packing %r (store or zstd)" % method)
+        hdr = self._updated_header()
+        if method == "store":
+            # The header records where its payload starts (u32 at 0x0e); a
+            # stored payload must sit exactly there, so keep the field truthful
+            # (it already is for any normally loaded database).
+            if struct.unpack_from("<I", hdr, PAYLOAD_OFF)[0] != len(hdr):
+                struct.pack_into("<I", hdr, PAYLOAD_OFF, len(hdr))
+            with open(out_path, "wb") as f:
+                f.write(hdr)
+                crc = 0
+                for n, _o in SECTIONS:
+                    mv = memoryview(self.sections[n])
+                    for i in range(0, len(mv), CHUNK):
+                        blk = mv[i:i + CHUNK]
+                        f.write(blk)
+                        crc = zlib.crc32(blk, crc)
+                f.write(struct.pack("<I", crc & 0xFFFFFFFF))
+        else:
+            with tempfile.TemporaryDirectory(prefix="idafix-") as td:
+                body = os.path.join(td, "body")
+                with open(body, "wb") as f:
+                    crc = 0
+                    for n, _o in SECTIONS:
+                        mv = memoryview(self.sections[n])
+                        for i in range(0, len(mv), CHUNK):
+                            blk = mv[i:i + CHUNK]
+                            f.write(blk)
+                            crc = zlib.crc32(blk, crc)
+                    f.write(struct.pack("<I", crc & 0xFFFFFFFF))
+                with open(out_path, "wb") as fo:
+                    fo.write(hdr)
+                    _zstd_compress_to(body, fo, level)
 
     def write_unpacked(self, d: str, stem: str = "db"):
         os.makedirs(d, exist_ok=True)
         for n, _o in SECTIONS:
             if n in self.sections:
-                open(os.path.join(d, "%s.%s" % (stem, n)), "wb").write(self.sections[n])
+                open(os.path.join(d, "%s.%s" % (stem, n)), "wb").write(
+                    self.sections[n])
         return os.path.join(d, stem + ".id0")
 
 
@@ -320,12 +512,16 @@ class Database:
 # donor acquisition
 # --------------------------------------------------------------------------- #
 def root_records(db: Database) -> list[tuple[bytes, bytes]]:
-    kv = db.btree().items()
     pref = node_prefix(ROOT_NODE_ID)
-    recs = [(k, v) for k, v in kv.items() if k.startswith(pref)]
     name_key = b"N" + ROOT_NODE_NAME
-    if name_key in kv:
-        recs.append((name_key, kv[name_key]))
+    recs, name_val = [], None
+    for k, v in db.btree().walk():
+        if k.startswith(pref):
+            recs.append((k, v))
+        elif k == name_key:
+            name_val = v
+    if name_val is not None:
+        recs.append((name_key, name_val))
     else:
         recs.append((name_key, struct.pack("<Q", ROOT_NODE_ID)))
     return sorted(recs)
@@ -422,7 +618,7 @@ def guess_binary(db_path: str) -> str | None:
 # commands
 # --------------------------------------------------------------------------- #
 def cmd_diagnose(args) -> int:
-    db = Database(args.db)
+    db = Database(args.db, force_store=args.force_store)
     bt = db.btree()
     rep = bt.check()
     live = live_companions(args.db)
@@ -431,7 +627,8 @@ def cmd_diagnose(args) -> int:
               % ", ".join(live))
         print("              The database is open in IDA, or was not closed cleanly,")
         print("              so this packed file is stale. Diagnose the .id0 instead.")
-    print("container   : %s" % ("packed .i64" if db.packed else "unpacked sections"))
+    print("container   : %s" % (("packed .i64 (%s)" % db.pack) if db.packed
+                                else "unpacked sections"))
     print("sections    : %s" % ", ".join(
         "%s=%d" % (n, len(db.sections[n])) for n, _ in SECTIONS if n in db.sections))
     print("id0         : root page %d, %d file pages, header says %d pages / %d records"
@@ -442,12 +639,8 @@ def cmd_diagnose(args) -> int:
     print("b-tree      : %d keys reachable over %d pages, sorted=%s, sentinels %s"
           % (rep["keys"], rep["reachable_pages"], rep["sorted"], rep["sentinels"]))
     print("structure   : %s" % ("OK" if rep["ok"] else "SUSPECT"))
-    kv = bt.items()
-    missing = [n for n, nid in (("Root Node", ROOT_NODE_ID),) 
-               if not any(k.startswith(node_prefix(nid)) for k in kv)]
-    if missing:
-        print("system nodes: MISSING %s  <-- this is why IDA says \"Database is empty\""
-              % ", ".join(missing))
+    if not any(k.startswith(node_prefix(ROOT_NODE_ID)) for k, _v in bt.walk()):
+        print("system nodes: MISSING Root Node  <-- this is why IDA says \"Database is empty\"")
         return 1
     print("system nodes: Root Node present")
     print("\nNo known defect found. This tool only repairs a deleted Root Node.")
@@ -455,14 +648,13 @@ def cmd_diagnose(args) -> int:
 
 
 def cmd_repair(args) -> int:
-    db = Database(args.db)
+    db = Database(args.db, force_store=args.force_store)
     bt = db.btree()
     rep = bt.check()
     if rep["error"]:
         print("id0 B-tree does not traverse (%s); this tool cannot help." % rep["error"])
         return 2
-    kv = bt.items()
-    if any(k.startswith(node_prefix(ROOT_NODE_ID)) for k in kv):
+    if any(k.startswith(node_prefix(ROOT_NODE_ID)) for k, _v in bt.walk()):
         print("Root Node is already present - nothing to repair.")
         return 0
     print("Root Node (0x%X) is missing: %d records in the tree, all reachable."
@@ -500,11 +692,13 @@ def cmd_repair(args) -> int:
     print("verify      : %d keys, sorted=%s, sentinels %s"
           % (post["keys"], post["sorted"], post["sentinels"]))
 
-    db.sections["id0"] = bytes(bt.d)
+    db.sections["id0"] = memoryview(bt.d)
     out = args.out or (os.path.splitext(args.db)[0] + "_RECOVERED" +
                        (os.path.splitext(args.db)[1] or ".i64"))
     if db.packed:
-        db.write_packed(out)
+        method = None if args.pack == "auto" else args.pack
+        db.write_packed(out, method=method)
+        print("packing     : %s" % (method or db.pack))
     else:
         out = db.write_unpacked(out)
     print("wrote       : %s" % out)
@@ -569,6 +763,8 @@ def main() -> int:
 
     d = sub.add_parser("diagnose", help="report id0 health and missing system netnodes")
     d.add_argument("db")
+    d.add_argument("--force-store", action="store_true",
+                   help="accept a stored payload whose CRC32 does not verify")
     d.set_defaults(fn=cmd_diagnose)
 
     r = sub.add_parser("repair", help="reinstate a deleted Root Node netnode")
@@ -579,6 +775,10 @@ def main() -> int:
     g.add_argument("--binary", help="original input file; a fresh db is built from it")
     r.add_argument("--python", help="interpreter with idalib installed "
                                 "(default: $IDAFIX_PYTHON, then whatever has it)")
+    r.add_argument("--pack", choices=["auto", "store", "zstd"], default="auto",
+                   help="packing of the output (default: same as the input)")
+    r.add_argument("--force-store", action="store_true",
+                   help="accept a stored payload whose CRC32 does not verify")
     r.add_argument("--verify-open", action="store_true",
                    help="open the result headlessly and print an inventory")
     r.set_defaults(fn=cmd_repair)
